@@ -4,10 +4,12 @@
 #include <thread>
 #include <atomic>
 #include <string>
+#include <vector>
 
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp/qos.hpp>
 #include <sensor_msgs/msg/image.hpp>
+#include <sensor_msgs/msg/compressed_image.hpp>
 #include <cv_bridge/cv_bridge.h>
 
 #include <opencv2/opencv.hpp>
@@ -24,30 +26,37 @@ public:
   {
     this->declare_parameter<int>("device_index", 4);
     this->declare_parameter<std::string>("topic_name", "/camera/night_vision_image_raw");
+    this->declare_parameter<std::string>("debug_topic_name", "/camera/night_vision_debug/compressed");
     this->declare_parameter<std::string>("frame_id", "camera_optical_frame");
     this->declare_parameter<double>("fps", 30.0);
     this->declare_parameter<int>("width", 640);
     this->declare_parameter<int>("height", 480);
+    this->declare_parameter<int>("jpeg_quality", 80);
 
     device_index_ = this->get_parameter("device_index").as_int();
     topic_name_ = this->get_parameter("topic_name").as_string();
+    debug_topic_name_ = this->get_parameter("debug_topic_name").as_string();
     frame_id_ = this->get_parameter("frame_id").as_string();
     fps_ = this->get_parameter("fps").as_double();
     width_ = this->get_parameter("width").as_int();
     height_ = this->get_parameter("height").as_int();
+    jpeg_quality_ = this->get_parameter("jpeg_quality").as_int();
 
     auto qos = rclcpp::QoS(rclcpp::KeepLast(1));
     qos.best_effort();
     qos.durability_volatile();
 
-    publisher_ = this->create_publisher<sensor_msgs::msg::Image>(topic_name_, qos);
+    raw_publisher_ =
+      this->create_publisher<sensor_msgs::msg::Image>(topic_name_, qos);
+
+    compressed_publisher_ =
+      this->create_publisher<sensor_msgs::msg::CompressedImage>(debug_topic_name_, qos);
 
     if (!cap_.open(device_index_, cv::CAP_V4L2)) {
       RCLCPP_ERROR(this->get_logger(), "카메라를 열 수 없습니다: /dev/video%d", device_index_);
       throw std::runtime_error("Cannot open camera");
     }
 
-    // 낮은 지연을 위한 설정
     cap_.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('M', 'J', 'P', 'G'));
     cap_.set(cv::CAP_PROP_BUFFERSIZE, 1);
     cap_.set(cv::CAP_PROP_FRAME_WIDTH, width_);
@@ -123,12 +132,31 @@ private:
       frame_copy = latest_frame_.clone();
     }
 
+    auto stamp = this->get_clock()->now();
+
     std_msgs::msg::Header header;
-    header.stamp = this->get_clock()->now();
+    header.stamp = stamp;
     header.frame_id = frame_id_;
 
-    auto msg = cv_bridge::CvImage(header, "bgr8", frame_copy).toImageMsg();
-    publisher_->publish(*msg);
+    auto raw_msg = cv_bridge::CvImage(header, "bgr8", frame_copy).toImageMsg();
+    raw_publisher_->publish(*raw_msg);
+
+    sensor_msgs::msg::CompressedImage compressed_msg;
+    compressed_msg.header = header;
+    compressed_msg.format = "jpeg";
+
+    std::vector<int> encode_params = {
+      cv::IMWRITE_JPEG_QUALITY, jpeg_quality_
+    };
+
+    if (cv::imencode(".jpg", frame_copy, compressed_msg.data, encode_params)) {
+      compressed_publisher_->publish(compressed_msg);
+    } else {
+      RCLCPP_WARN_THROTTLE(
+        this->get_logger(), *this->get_clock(), 2000,
+        "night vision JPEG 인코딩 실패"
+      );
+    }
 
     publish_count_++;
     auto now = this->now();
@@ -158,11 +186,14 @@ private:
   int device_index_;
   int width_;
   int height_;
+  int jpeg_quality_;
   double fps_;
   std::string topic_name_;
+  std::string debug_topic_name_;
   std::string frame_id_;
 
-  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr raw_publisher_;
+  rclcpp::Publisher<sensor_msgs::msg::CompressedImage>::SharedPtr compressed_publisher_;
   rclcpp::TimerBase::SharedPtr publish_timer_;
 
   cv::VideoCapture cap_;
